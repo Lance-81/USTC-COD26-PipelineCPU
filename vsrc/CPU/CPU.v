@@ -87,15 +87,26 @@ module CPU (
     wire [ 0 : 0] alu_src0_sel_ex;
     wire [ 0 : 0] alu_src1_sel_ex;
     wire [ 3 : 0] br_type_ex;
+    wire [ 4 : 0] rf_ra0_ex;
+    wire [ 4 : 0] rf_ra1_ex;
+    wire [31 : 0] rf_rd0_raw_ex;
+    wire [31 : 0] rf_rd1_raw_ex;
     wire [31 : 0] rf_rd0_ex;
     wire [31 : 0] rf_rd1_ex;
+    wire [ 0 : 0] rf_rd0_fe;
+    wire [ 0 : 0] rf_rd1_fe;
+    wire [31 : 0] rf_rd0_fd;
+    wire [31 : 0] rf_rd1_fd;
     wire [31 : 0] alu_src0_ex;
     wire [31 : 0] alu_src1_ex;
     wire [31 : 0] alu_res_ex;
     wire [31 : 0] pc_branch_ex;
     wire [31 : 0] pc_j_ex;
     wire [ 1 : 0] npc_sel_ex;
-    wire [ 0 : 0] flush_pipe;
+    wire [ 0 : 0] stall_pc;
+    wire [ 0 : 0] stall_if_id;
+    wire [ 0 : 0] flush_if_id;
+    wire [ 0 : 0] flush_id_ex;
 
 /* -------------------------------- MEM stage ------------------------------- */
     wire [ 0 : 0] commit_mem;
@@ -108,6 +119,7 @@ module CPU (
     wire [ 1 : 0] rf_wd_sel_mem;
     wire [31 : 0] alu_res_mem;
     wire [31 : 0] rf_rd1_mem;
+    wire [31 : 0] rf_wd_mem;
     wire [ 0 : 0] dmem_we_raw_mem;
     wire [31 : 0] dmem_rd_out_mem;
     wire [31 : 0] dmem_wd_out_mem;
@@ -130,11 +142,13 @@ module CPU (
 
 /* ------------------------------ PC and IF/ID ------------------------------ */
     PC my_pc (
-        .clk    (clk        ),
-        .rst    (rst        ),
-        .en     (global_en  ),
-        .npc    (npc_if     ),
-        .pc     (pc_if      )
+        .clk            (clk            ),
+        .rst            (rst            ),
+        .en             (global_en      ),
+        .stall          (stall_pc       ),
+        .flush          (flush_if_id    ),
+        .npc            (npc_if         ),
+        .pc             (pc_if          )
     );
 
     MUX2 #(
@@ -148,16 +162,28 @@ module CPU (
         .res            (npc_if         )
     );
 
-    // 跳转在EX段才知道结果。若不是PC+4，则IF和ID里已有两条顺序取到的错误指令，
-    // 下一拍清空IF/ID与ID/EX，防止它们提交或产生写寄存器/写存储器副作用。
-    assign flush_pipe = (npc_sel_ex != NPC_PC4);
+    // Lab6新增：集中产生PC和段间寄存器的停驻/冲刷控制信号。
+    // 控制冒险时flush_if_id同时交给PC，表示PC应采用已经修正好的npc。
+    // commit_ex用于避免气泡中的控制信号误触发Load-Use停顿。
+    SegCtrl my_segctrl (
+        .rf_we_ex       (commit_ex & rf_we_ex ),
+        .rf_wd_sel_ex   (rf_wd_sel_ex         ),
+        .rf_wa_ex       (rf_wa_ex             ),
+        .rf_ra0_id      (rf_ra0_id            ),
+        .rf_ra1_id      (rf_ra1_id            ),
+        .npc_sel_ex     (npc_sel_ex           ),
+        .stall_pc       (stall_pc             ),
+        .stall_if_id    (stall_if_id          ),
+        .flush_if_id    (flush_if_id          ),
+        .flush_id_ex    (flush_id_ex          )
+    );
 
     IF_ID_REG if_id_reg (
         .clk            (clk            ),
         .rst            (rst            ),
         .en             (global_en      ),
-        .stall          (1'b0           ),
-        .flush          (flush_pipe     ),
+        .stall          (stall_if_id    ),
+        .flush          (flush_if_id    ),
         .commit_i       (commit_if      ),
         .pc_i           (pc_if          ),
         .pc_add4_i      (pc_add4_if     ),
@@ -202,7 +228,7 @@ module CPU (
         .rst                (rst                ),
         .en                 (global_en          ),
         .stall              (1'b0               ),
-        .flush              (flush_pipe         ),
+        .flush              (flush_id_ex        ),
         .commit_i           (commit_id          ),
         .pc_i               (pc_id              ),
         .pc_add4_i          (pc_add4_id         ),
@@ -227,19 +253,54 @@ module CPU (
         .alu_op_o           (alu_op_ex          ),
         .dmem_access_o      (dmem_access_ex     ),
         .imm_o              (imm_ex             ),
-        .rf_ra0_o           (                   ),
-        .rf_ra1_o           (                   ),
+        .rf_ra0_o           (rf_ra0_ex          ),
+        .rf_ra1_o           (rf_ra1_ex          ),
         .rf_wa_o            (rf_wa_ex           ),
         .rf_we_o            (rf_we_ex           ),
         .rf_wd_sel_o        (rf_wd_sel_ex       ),
         .alu_src0_sel_o     (alu_src0_sel_ex    ),
         .alu_src1_sel_o     (alu_src1_sel_ex    ),
         .br_type_o          (br_type_ex         ),
-        .rf_rd0_o           (rf_rd0_ex          ),
-        .rf_rd1_o           (rf_rd1_ex          )
+        .rf_rd0_o           (rf_rd0_raw_ex      ),
+        .rf_rd1_o           (rf_rd1_raw_ex      )
     );
 
 /* ----------------------------- EX and EX/MEM ------------------------------ */
+    Forwarding my_forwarding (
+        .rf_we_mem      (commit_mem & rf_we_mem ),
+        .rf_we_wb       (commit_wb & rf_we_wb   ),
+        .rf_wa_mem      (rf_wa_mem              ),
+        .rf_wa_wb       (rf_wa_wb               ),
+        .rf_wd_mem      (rf_wd_mem              ),
+        .rf_wd_wb       (rf_wd_wb               ),
+        .rf_ra0_ex      (rf_ra0_ex              ),
+        .rf_ra1_ex      (rf_ra1_ex              ),
+        .rf_rd0_fe      (rf_rd0_fe              ),
+        .rf_rd1_fe      (rf_rd1_fe              ),
+        .rf_rd0_fd      (rf_rd0_fd              ),
+        .rf_rd1_fd      (rf_rd1_fd              )
+    );
+
+    // Lab6新增：段间寄存器保存的是寄存器堆读出的原始值，
+    // 真正进入EX段使用前，需要先根据前递单元选择最新数据。
+    MUX1 #(
+        .WIDTH          (32             )
+    ) mux_rf_rd0_forward (
+        .src0           (rf_rd0_raw_ex  ),
+        .src1           (rf_rd0_fd      ),
+        .sel            (rf_rd0_fe      ),
+        .res            (rf_rd0_ex      )
+    );
+
+    MUX1 #(
+        .WIDTH          (32             )
+    ) mux_rf_rd1_forward (
+        .src0           (rf_rd1_raw_ex  ),
+        .src1           (rf_rd1_fd      ),
+        .sel            (rf_rd1_fe      ),
+        .res            (rf_rd1_ex      )
+    );
+
     MUX1 #(
         .WIDTH          (32             )
     ) mux_alu_src0 (
@@ -305,6 +366,11 @@ module CPU (
     );
 
 /* ----------------------------- MEM and MEM/WB ----------------------------- */
+    // Lab6新增：MEM段可立即前递的是上一拍EX段算出的ALU结果。
+    // load的数据要到MEM段末尾才有效，Load-Use冒险已由SegCtrl插入气泡，
+    // 因此真正需要load结果的指令会在下一拍从WB段前递。
+    assign rf_wd_mem = alu_res_mem;
+
     assign dmem_we_raw_mem = commit_mem &&
                              ((dmem_access_mem == DMEM_SB) ||
                               (dmem_access_mem == DMEM_SH) ||
